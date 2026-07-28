@@ -48,6 +48,11 @@ raw_download/
 *.webp
 *.tiff
 
+# Exception: project documentation artwork, which contains no source imagery.
+# Keep this list explicit -- do not broaden it to a directory of images, or a
+# stray claim photograph could slip through.
+!project-infographic.png
+
 # =============================================================================
 # 3. DERIVED DATA  --  embeds the licensed source columns, so also excluded
 #

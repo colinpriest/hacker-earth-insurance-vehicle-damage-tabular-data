@@ -4,6 +4,8 @@ A reproducible Python pipeline that turns the HackerEarth / Kaggle **"Fast, Furi
 
 Built for actuarial modelling and synthetic-tabular-data benchmarking, so the design prioritises deterministic ingestion, schema stability, auditable quality checks, and a hard separation between original source columns and model-derived columns.
 
+![End-to-end pipeline: accident photographs and competition CSVs are inventoried, SHA256-hashed and canonicalised into a claims table (Stages A–B); 35 structured fields per image — damage severity, scene cues, airbag deployment, parts affected — are extracted through the OpenAI API (Stage C); results are validated with one-to-one merge assertions and exported as a 43-column analysis table for modelling or a 96-column audited table carrying the full extraction metadata (Stages D–E). 1,999 claims with 35 derived features.](project-infographic.png)
+
 - **Output grain:** one row per claim, 1,999 claims (1,399 labelled train + 600 unlabelled test)
 - **Docs:** [data dictionary](docs/insurance-motor-claims-data-dictionary.md) · [data provenance](docs/data-provenance.md)
 
@@ -307,8 +309,11 @@ Material added by later derivative benchmarks (INSURBIAS synthetic narratives, c
 ├── source-data/               raw Kaggle data (gitignored)
 ├── data/                      pipeline outputs (gitignored)
 ├── manifests/                 acquisition manifest, hashes, column mapping (gitignored)
+├── project-infographic.png    pipeline overview shown above
 ├── requirements.txt
 ├── .gitignore
 ├── .env.example               template — copy to .env and add your key
 └── .env                       OPENAI_API_KEY (gitignored)
 ```
+
+`.gitignore` blocks all image formats so that no source photograph can be committed; `project-infographic.png` is un-ignored by an explicit single-filename exception.
