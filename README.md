@@ -1,0 +1,253 @@
+# Vehicle Insurance Claims + Image-Derived Structured Features
+
+A reproducible Python pipeline that turns the HackerEarth / Kaggle **"Fast, Furious and Insured"** vehicle-insurance competition data into a single analysis-ready tabular dataset, enriched with **35 structured fields extracted from the accident photographs** via the OpenAI API.
+
+Built for actuarial modelling and synthetic-tabular-data benchmarking, so the design prioritises deterministic ingestion, schema stability, auditable quality checks, and a hard separation between original source columns and model-derived columns.
+
+- **Output grain:** one row per claim, 1,999 claims (1,399 labelled train + 600 unlabelled test)
+- **Columns:** 96 total — 18 identifier/provenance, 13 original competition fields, 36 image-derived (35 extracted + 1 validation-derived), 14 extraction audit, 15 field-level confidences
+- **Docs:** [data dictionary](docs/insurance-motor-claims-data-dictionary.md) · [data provenance](docs/data-provenance.md)
+
+> **The image-derived columns are model-generated observations of photographs, not adjuster-verified ground truth.** Treat them accordingly. See [Caveats](#caveats).
+
+---
+
+## Quickstart
+
+### 1. Prerequisites
+
+```bash
+pip install -r requirements.txt
+```
+
+### 2. Source data
+
+The pipeline reads the unpacked Kaggle mirror from `source-data/`. This repository does **not** redistribute it — download it yourself:
+
+```bash
+kaggle datasets download -d hotsonhonet/hackerearths-fast-furious-and-insured-challenge -p raw_download/
+unzip raw_download/hackerearths-fast-furious-and-insured-challenge.zip -d source-data/
+```
+
+Expected layout:
+
+```
+source-data/
+  train.csv          1,399 rows (labelled)
+  test.csv             600 rows (unlabelled)
+  trainImages/       1,399 JPEGs
+  testImages/          600 JPEGs
+```
+
+### 3. API key
+
+Create a `.env` file in the project root:
+
+```
+OPENAI_API_KEY=sk-...
+```
+
+The pipeline reads the key from `.env` (falling back to the environment variable if the file is absent). `.env` is gitignored — never commit it.
+
+### 4. Run
+
+```bash
+PYTHONPATH=src python -m ffi_pipeline.cli all
+```
+
+Or one stage at a time:
+
+```bash
+PYTHONPATH=src python -m ffi_pipeline.cli acquire     # hash raw files, write manifest
+PYTHONPATH=src python -m ffi_pipeline.cli canonical   # build canonical claims table
+PYTHONPATH=src python -m ffi_pipeline.cli extract     # OpenAI image extraction
+PYTHONPATH=src python -m ffi_pipeline.cli merge       # validate, merge, release
+PYTHONPATH=src python -m ffi_pipeline.cli calibrate   # stratified human-review sample
+```
+
+Cost check before spending anything:
+
+```bash
+PYTHONPATH=src python -m ffi_pipeline.cli extract --dry-run
+PYTHONPATH=src python -m ffi_pipeline.cli extract --limit 20 --run-label pilot
+```
+
+---
+
+## Pipeline stages
+
+| Stage | Module | Input | Output |
+| :-- | :-- | :-- | :-- |
+| **A** Acquisition | `stage_a_acquire.py` | `source-data/` | `manifests/acquisition_manifest.json`, `manifests/file_hashes.csv` |
+| **B** Canonical table | `stage_b_canonical.py` | raw CSVs + images | `data/interim/canonical_claims.parquet`, `manifests/column_mapping.csv`, orphan-image report |
+| **C** Image extraction | `stage_c_extract.py` | canonical image paths | `data/interim/extraction_runs/<run_id>/image_features_raw.jsonl`, `data/interim/image_features.parquet` |
+| **D** Validate & merge | `stage_d_merge.py` | canonical + features | `data/final/claims_with_image_features{,_strict}.parquet`, `exclusions.csv`, `validation_report.json`, `*.schema.json` |
+| — Calibration | `calibration.py` | broad release | `data/interim/calibration/calibration_sample.csv` + HTML contact sheet |
+
+**Stage A** does not re-download: the archive is already present, so it inventories and SHA256-hashes every raw file and records the dataset URL, origin competition URL and acquisition time. The equivalent `kaggle` command is retained in the module docstring and the manifest.
+
+**Stage B** standardises column names to snake_case (mapping written to `manifests/column_mapping.csv`), derives `claim_id` from the image filename stem, links each row to exactly one image, verifies every image opens, and flags duplicates and missingness. Nothing is dropped here.
+
+**Stage C** sends one image per request with a strict JSON schema — every categorical field is an enum, `additionalProperties` is false. Runs are **resumable and never overwritten**: the run directory is keyed on prompt version + model, so re-running skips already-successful claims, and a different model or prompt writes to a fresh directory. Raw responses are appended verbatim to JSONL for audit.
+
+**Stage D** validates source and extraction independently, merges on `claim_id` with a `one_to_one` assertion, assigns every claim an `inclusion_status`, and writes both a broad and a strict release.
+
+---
+
+## Outputs
+
+```
+data/
+  interim/
+    canonical_claims.parquet              one row per claim, all source fields retained
+    image_features.parquet                flattened extraction output
+    extraction_runs/<run_id>/
+      image_features_raw.jsonl            verbatim API responses (audit trail)
+      image_features.parquet              this run's features
+      run_meta.json                       model, prompt version, response schema, token totals
+    calibration/
+      calibration_sample.csv              stratified 100-claim review workbook
+      calibration_contact_sheet.html      images + extracted values, side by side
+  final/
+    claims_with_image_features.parquet    BROAD release (+ .csv twin)
+    claims_with_image_features_strict.parquet  STRICT release (+ .csv twin)
+    claims_with_image_features.schema.json     machine-readable schema
+    exclusions.csv                        excluded claim IDs + reason codes
+    validation_report.json                counts, distributions, reason-code frequencies
+    orphan_images.csv                     images not linked to any claim row
+manifests/
+  acquisition_manifest.json               source URLs, timestamps, per-file SHA256
+  file_hashes.csv                         checksums in tabular form
+  column_mapping.csv                      original → standardised column names
+```
+
+### Two release tables
+
+| Table | Contents | Use |
+| :-- | :-- | :-- |
+| **Broad** | All rows with valid source data and a successful extraction, including moderate-confidence and flagged rows | Preserves realistic missingness and uncertainty — the point of the dataset for synthetic-data benchmarking |
+| **Strict** | Valid financials, readable image, valid JSON, `overall_image_confidence ≥ 0.80`, no severe logical contradiction | Clean subset for headline modelling |
+
+Both are released deliberately: actuarial datasets are small, and filtering to a single aggressive table throws away benchmarking value.
+
+---
+
+## Extracted image fields
+
+35 structured fields per photograph, all enum-constrained apart from the zone count (full definitions in the [data dictionary](docs/insurance-motor-claims-data-dictionary.md)):
+
+- **Vehicle** — `vehicle_type`, `vehicle_colour`, `drivable_condition`
+- **Damage summary** — `damage_presence`, `damage_severity_visible`, `num_damaged_zones_visible`, `primary_damage_zone`, `secondary_damage_zone`, `damage_pattern`
+- **Nine zones** — `damage_zone_{left,front_left,front,front_right,right,rear_right,rear,rear_left,top}`, each `none`/`scratched`/`dented`/`burned`/`multiple`/`unknown`
+- **Nine parts** — bumper, headlight, windshield, window, wheel, door, hood, trunk/tailgate, roof
+- **Scene cues** — `airbag_deployed_visible`, `fluid_leak_visible`, `vehicle_upright`, `tow_required_visible_proxy`, `photo_viewpoint`, `image_quality`, `occlusion_level`, `lighting_condition`
+- **Confidence** — `overall_image_confidence` plus 15 `conf_*` field-level scores
+
+The prompt ([`prompts/image_extraction_v1_0.txt`](prompts/image_extraction_v1_0.txt)) restricts the model to visual observation and explicitly forbids inferring claim amount, liability, coverage or driver characteristics. **No tabular field is ever sent to the API** — the model sees the photograph and nothing else.
+
+---
+
+## Configuration
+
+Everything lives in [`src/ffi_pipeline/config.py`](src/ffi_pipeline/config.py). The knobs most likely to matter:
+
+| Setting | Default | Meaning |
+| :-- | :-- | :-- |
+| `DEFAULT_MODEL` | `gpt-5.4-mini` | Extraction model (`--model`) |
+| `DEFAULT_EXTRACTION_SCOPE` | `all` | `all`, `train` or `test` (`--scope`) |
+| `DEFAULT_MAX_WORKERS` | `8` | Concurrent API requests (`--max-workers`) |
+| `DEFAULT_MAX_ATTEMPTS` | `4` | Retries per image on transient errors |
+| `PROMPT_VERSION` | `img_extract_v1_0` | Versioned prompt identifier, stamped on every row |
+| `TREAT_SENTINELS_AS_MISSING` | `True` | Treat `-999` in `Amount` as missing rather than as a value |
+| `CONFIDENCE_ACCEPT` / `CONFIDENCE_FLAG` | `0.80` / `0.60` | Confidence bands for accept / flag / re-extract |
+| `MAX_BURNED_ZONES_BEFORE_REVIEW` | `2` | Flag threshold for over-called fire damage |
+
+### Decisions taken where the spec left a choice
+
+| Decision | Chosen | Why |
+| :-- | :-- | :-- |
+| Extraction scope | All 1,999 claims (train + test) | Maximises dataset size; test rows simply have null targets and are tagged `source_split` |
+| Model | `gpt-5.4-mini` | Good vision quality with structured outputs at low cost, well matched to these small images |
+| `-999` in `Amount` | Nulled + flagged | It is a missing-data placeholder on a single row, not a negative claim; the raw value is preserved in `claim_amount_raw_amount` |
+| Calibration review | Sample generated, pipeline not blocked | Emits the review workbook and contact sheet without gating the full run on human coding |
+
+Each is a one-line change in `config.py` or a CLI flag.
+
+---
+
+## Reference run
+
+The committed documentation describes this run (`gpt-5.4-mini`, prompt `img_extract_v1_0`, all 1,999 claims):
+
+| Metric | Value |
+| :-- | :-- |
+| Images extracted | 1,999 / 1,999 — **zero API failures, zero retries** |
+| Valid JSON responses | 1,999 (100%) |
+| Tokens (in / out) | 4,365,688 / 1,230,024 |
+| Broad release rows | 1,999 (887 `included`, 1,112 `included_flagged`) |
+| Strict release rows | 979 |
+| Excluded rows | 0 |
+| `overall_image_confidence` | mean 0.72, median 0.82, range 0.02–0.97 |
+| Confidence bands | 1,118 high · 376 moderate · 505 low |
+
+Most frequent review flags: `unlabelled_split` (600, informational), `low_confidence` (505), `moderate_confidence` (376), `duplicate_image_reuse` (128), `zone_count_mismatch` (110), `missing_financial_fields` (89), `zero_zones_but_damage_present` (21), `motorcycle_parts_not_applicable` (18), `excess_burned_zones` (13).
+
+The released table was independently re-checked against the declared schema: column names and order, non-nullable columns, every categorical level, the [0, 9] zone-count range, all confidences in [0, 1], `claim_amount ≥ 0`, `max_coverage ≥ min_coverage`, and flag/status consistency. All checks pass.
+
+## Caveats
+
+**Reused photographs — read this before modelling.** 61 distinct images are attached to more than one claim row (128 rows; groups of 2, 3 and 4, with 20 groups spanning the train/test boundary). This is a property of the published competition data. The image-derived columns are therefore **not independent across rows**, and the published train/test split leaks. Group-split on `image_sha256`, or filter `duplicate_image_reuse`, before evaluating.
+
+**Model output, not ground truth.** The image-derived fields have not been validated against human coding at scale. Run `calibrate` and code the sample before treating them as labels. `drivable_condition` and `tow_required_visible_proxy` are the most inferential and warrant the most scrutiny.
+
+In a small visual spot-check, damage fields (severity, zones, drivability, viewpoint) matched the photographs well, including edge cases the uncertainty labels handled correctly. `vehicle_colour` was the one field observed to fail: on a severely wrecked, debris-strewn vehicle a dark grey car was coded `white`. Expect colour accuracy to degrade precisely where damage is worst — treat `vehicle_colour` as the least reliable field on high-severity rows.
+
+**Extraction is not bit-reproducible.** The same image can yield slightly different values on re-extraction. Reproducibility comes from retained artefacts — raw JSONL, model ID, prompt version, response schema — not from re-execution.
+
+**`unknown` on zone columns means "not visible in frame", not "undamaged".** Imputing it to `none` will systematically understate damage.
+
+**Small, heterogeneous images.** Typically ~275×183 px, many apparently stock or web-sourced rather than adjuster photographs. Fine detail often is not resolvable, so uncertainty labels are common and legitimate. Many images show undamaged vehicles — a property of the original data, not an extraction failure.
+
+**No currency or units** are documented for any monetary field. Treat them as unitless.
+
+**Test split has no targets** by construction: `source_condition` and all claim-amount columns are null for its 600 rows.
+
+---
+
+## Data licensing
+
+The competition data are third-party material redistributed via Kaggle. **This repository does not redistribute them.** `source-data/` and all derived data outputs (`data/`) are gitignored, because the derived tables embed the original competition columns.
+
+To reproduce: download from the [Kaggle dataset page](https://www.kaggle.com/datasets/hotsonhonet/hackerearths-fast-furious-and-insured-challenge) under your own account, then run the pipeline. Check the licence stated there before redistributing any part of it, derived tables included.
+
+Original competition: [HackerEarth ML Challenge — Vehicle Insurance Claim](https://www.hackerearth.com/challenges/competitive/hackerearth-machine-learning-challenge-vehicle-insurance-claim/). Full chain in [docs/data-provenance.md](docs/data-provenance.md).
+
+Material added by later derivative benchmarks (INSURBIAS synthetic narratives, counterfactual prompts, model predictions) is deliberately **excluded** — only the original competition tables and photographs are ingested.
+
+---
+
+## Repository layout
+
+```
+├── src/ffi_pipeline/          pipeline package
+│   ├── config.py              paths, provenance constants, runtime knobs
+│   ├── schema.py              enums, OpenAI response schema, output table schema
+│   ├── validation.py          source / extraction / merge validation rules
+│   ├── stage_a_acquire.py     Stage A
+│   ├── stage_b_canonical.py   Stage B
+│   ├── stage_c_extract.py     Stage C
+│   ├── stage_d_merge.py       Stage D
+│   ├── calibration.py         stratified human-review sample
+│   └── cli.py                 command-line entry point
+├── prompts/
+│   └── image_extraction_v1_0.txt
+├── docs/
+│   ├── insurance-motor-claims-data-dictionary.md
+│   └── data-provenance.md
+├── specs/                     original specification
+├── source-data/               raw Kaggle data (gitignored)
+├── data/                      pipeline outputs (gitignored)
+├── manifests/                 acquisition manifest, hashes, column mapping (gitignored)
+├── requirements.txt
+└── .env                       OPENAI_API_KEY (gitignored)
+```

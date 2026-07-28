@@ -1,0 +1,164 @@
+# =============================================================================
+# 1. SECRETS  --  never commit
+# =============================================================================
+.env
+.env.*
+!.env.example
+.envrc
+*.pem
+*.key
+*.p12
+*.pfx
+id_rsa*
+kaggle.json
+.kaggle/
+credentials.json
+credentials*.json
+secrets.json
+secrets*.json
+service-account*.json
+*service_account*.json
+.aws/
+.netrc
+
+# =============================================================================
+# 2. LICENSED SOURCE DATA  --  do not redistribute
+#
+# The competition data are third-party material obtained via a Kaggle mirror.
+# This repository must not redistribute them, nor any derived table that embeds
+# the original competition columns. Reproduce by downloading from Kaggle under
+# your own account. See docs/data-provenance.md.
+# =============================================================================
+source-data/
+raw_download/
+*.zip
+*.tar
+*.tar.gz
+*.tgz
+*.7z
+*.rar
+
+# Photographs of vehicles from the source dataset (belt-and-braces: the images
+# live under source-data/, but never let a stray copy be committed).
+*.jpg
+*.jpeg
+*.png
+*.gif
+*.bmp
+*.webp
+*.tiff
+
+# =============================================================================
+# 3. DERIVED DATA  --  embeds the licensed source columns, so also excluded
+#
+# data/* rather than data/ so the .gitkeep placeholder can be un-ignored:
+# git cannot re-include a path inside an ignored directory.
+# =============================================================================
+data/*
+!data/.gitkeep
+
+# Belt-and-braces on data formats, wherever they land in the tree.
+*.parquet
+*.feather
+*.arrow
+*.jsonl
+*.ndjson
+*.csv
+*.tsv
+*.xlsx
+*.xls
+*.db
+*.sqlite
+*.sqlite3
+*.h5
+*.hdf5
+*.pkl
+*.pickle
+*.npy
+*.npz
+
+# =============================================================================
+# 4. RUN ARTEFACTS  --  reproducible, machine-specific, or large
+#
+# Manifests enumerate the licensed dataset's file inventory and local paths, so
+# they are excluded too; regenerate with `cli acquire`.
+# =============================================================================
+manifests/
+logs/
+*.log
+outputs/
+scratch/
+tmp/
+.tmp/
+
+# =============================================================================
+# 5. NOTEBOOKS
+#
+# WARNING: a committed notebook can embed claim rows and images in its saved
+# output cells. Strip outputs (e.g. nbstripout) before committing any notebook.
+# =============================================================================
+.ipynb_checkpoints/
+*-checkpoint.ipynb
+
+# =============================================================================
+# 6. PYTHON
+# =============================================================================
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+share/python-wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+MANIFEST
+
+# Virtual environments
+.venv/
+venv/
+env/
+ENV/
+.python-version
+
+# Tooling caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.dmypy.json
+.coverage
+.coverage.*
+htmlcov/
+.tox/
+.nox/
+.hypothesis/
+
+# =============================================================================
+# 7. EDITORS AND OS
+# =============================================================================
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+Thumbs.db
+ehthumbs.db
+desktop.ini
+$RECYCLE.BIN/
