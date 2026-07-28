@@ -5,8 +5,16 @@ A reproducible Python pipeline that turns the HackerEarth / Kaggle **"Fast, Furi
 Built for actuarial modelling and synthetic-tabular-data benchmarking, so the design prioritises deterministic ingestion, schema stability, auditable quality checks, and a hard separation between original source columns and model-derived columns.
 
 - **Output grain:** one row per claim, 1,999 claims (1,399 labelled train + 600 unlabelled test)
-- **Columns:** 96 total — 18 identifier/provenance, 13 original competition fields, 36 image-derived (35 extracted + 1 validation-derived), 14 extraction audit, 15 field-level confidences
 - **Docs:** [data dictionary](docs/insurance-motor-claims-data-dictionary.md) · [data provenance](docs/data-provenance.md)
+
+### Two output tables
+
+| Table | Files | Columns | Use it when |
+| :-- | :-- | :-- | :-- |
+| **Analysis** *(primary)* | `data/final/insurance_motor_claims{,_strict}.{csv,parquet}` | **43** — 1 id, 5 numeric, 1 date, 36 categorical | You want an ordinary data table. No provenance, no hashes, no confidences, no extraction metadata, no boolean indicator or sentinel-marker columns, no all-null columns. |
+| **Audited** | `data/final/claims_with_image_features{,_strict}.{csv,parquet}` | **96** — adds 18 provenance, 14 extraction audit, 15 field-level confidences, plus raw/flag columns | You need to audit provenance, confidence or validation outcomes. |
+
+Both are one row per claim and join on `claim_id`, so nothing is lost by working from the analysis table.
 
 > **The image-derived columns are model-generated observations of photographs, not adjuster-verified ground truth.** Treat them accordingly. See [Caveats](#caveats).
 
@@ -61,7 +69,8 @@ Or one stage at a time:
 PYTHONPATH=src python -m ffi_pipeline.cli acquire     # hash raw files, write manifest
 PYTHONPATH=src python -m ffi_pipeline.cli canonical   # build canonical claims table
 PYTHONPATH=src python -m ffi_pipeline.cli extract     # OpenAI image extraction
-PYTHONPATH=src python -m ffi_pipeline.cli merge       # validate, merge, release
+PYTHONPATH=src python -m ffi_pipeline.cli merge       # validate, merge, audited release
+PYTHONPATH=src python -m ffi_pipeline.cli analysis    # clean 43-column analysis table
 PYTHONPATH=src python -m ffi_pipeline.cli calibrate   # stratified human-review sample
 ```
 
@@ -82,6 +91,7 @@ PYTHONPATH=src python -m ffi_pipeline.cli extract --limit 20 --run-label pilot
 | **B** Canonical table | `stage_b_canonical.py` | raw CSVs + images | `data/interim/canonical_claims.parquet`, `manifests/column_mapping.csv`, orphan-image report |
 | **C** Image extraction | `stage_c_extract.py` | canonical image paths | `data/interim/extraction_runs/<run_id>/image_features_raw.jsonl`, `data/interim/image_features.parquet` |
 | **D** Validate & merge | `stage_d_merge.py` | canonical + features | `data/final/claims_with_image_features{,_strict}.parquet`, `exclusions.csv`, `validation_report.json`, `*.schema.json` |
+| **E** Analysis table | `stage_e_analysis.py` | audited release | `data/final/insurance_motor_claims{,_strict}.{csv,parquet}` |
 | — Calibration | `calibration.py` | broad release | `data/interim/calibration/calibration_sample.csv` + HTML contact sheet |
 
 **Stage A** does not re-download: the archive is already present, so it inventories and SHA256-hashes every raw file and records the dataset URL, origin competition URL and acquisition time. The equivalent `kaggle` command is retained in the module docstring and the manifest.
@@ -91,6 +101,8 @@ PYTHONPATH=src python -m ffi_pipeline.cli extract --limit 20 --run-label pilot
 **Stage C** sends one image per request with a strict JSON schema — every categorical field is an enum, `additionalProperties` is false. Runs are **resumable and never overwritten**: the run directory is keyed on prompt version + model, so re-running skips already-successful claims, and a different model or prompt writes to a fresh directory. Raw responses are appended verbatim to JSONL for audit.
 
 **Stage D** validates source and extraction independently, merges on `claim_id` with a `one_to_one` assertion, assigns every claim an `inclusion_status`, and writes both a broad and a strict release.
+
+**Stage E** projects that audited release down to the analysis table — dropping every provenance, confidence, audit and indicator column, and typing what remains as numeric, date or categorical with its full declared level set. It re-checks every categorical against the declared levels and fails loudly on anything unexpected, so the clean table cannot silently drift from the schema.
 
 ---
 
@@ -109,8 +121,10 @@ data/
       calibration_sample.csv              stratified 100-claim review workbook
       calibration_contact_sheet.html      images + extracted values, side by side
   final/
-    claims_with_image_features.parquet    BROAD release (+ .csv twin)
-    claims_with_image_features_strict.parquet  STRICT release (+ .csv twin)
+    insurance_motor_claims.csv/.parquet          ANALYSIS table, broad  (43 cols)
+    insurance_motor_claims_strict.csv/.parquet   ANALYSIS table, strict (43 cols)
+    claims_with_image_features.parquet    AUDITED release, broad (+ .csv twin)
+    claims_with_image_features_strict.parquet  AUDITED release, strict (+ .csv twin)
     claims_with_image_features.schema.json     machine-readable schema
     exclusions.csv                        excluded claim IDs + reason codes
     validation_report.json                counts, distributions, reason-code frequencies
@@ -121,14 +135,22 @@ manifests/
   column_mapping.csv                      original → standardised column names
 ```
 
-### Two release tables
+### Broad vs strict
 
-| Table | Contents | Use |
+The broad/strict split applies to both tables, giving four files:
+
+| | Contents | Rows |
 | :-- | :-- | :-- |
-| **Broad** | All rows with valid source data and a successful extraction, including moderate-confidence and flagged rows | Preserves realistic missingness and uncertainty — the point of the dataset for synthetic-data benchmarking |
-| **Strict** | Valid financials, readable image, valid JSON, `overall_image_confidence ≥ 0.80`, no severe logical contradiction | Clean subset for headline modelling |
+| **Broad** | All rows with valid source data and a successful extraction, including moderate-confidence and flagged rows | 1,999 |
+| **Strict** | Valid financials, readable image, valid JSON, `overall_image_confidence ≥ 0.80`, no severe logical contradiction | 979 |
 
 Both are released deliberately: actuarial datasets are small, and filtering to a single aggressive table throws away benchmarking value.
+
+### Reading the analysis table
+
+`unknown`, `unclear` and `not_visible` are **real categorical levels, not missing values** — they are kept rather than nulled because they carry information a null would destroy. In particular, `unknown` on a `damage_zone_*` column means *that zone is not visible in the photograph*, a statement about camera framing rather than about damage. Recoding it to `none` will systematically understate damage. Nulls, by contrast, mean genuinely absent data: the unlabelled test targets, blank source columns, and the one placeholder claim amount.
+
+Ordinal columns (`damage_severity_visible`, `image_quality`, `occlusion_level`, `drivable_condition`) are stored **unordered**, because each carries an uncertainty label with no place on its scale. The intended orders are in the [data dictionary](docs/insurance-motor-claims-data-dictionary.md) and in `ORDINAL_ORDERS` in `src/ffi_pipeline/schema.py`.
 
 ---
 

@@ -1,28 +1,82 @@
-# Data Dictionary — `claims_with_image_features`
+# Data Dictionary — Insurance Motor Claims
 
-Data dictionary for the output table produced by this pipeline, released as:
+The pipeline emits two tables. Which one you want depends on whether you are **using** the data or **auditing** it.
 
-| File | Contents |
-| :-- | :-- |
-| `data/final/claims_with_image_features.parquet` | **Broad release.** All claims with valid source data and a successful image extraction, including moderate-confidence and flagged rows. |
-| `data/final/claims_with_image_features_strict.parquet` | **Strict release.** Subset meeting all quality gates (see [Release tables](#release-tables)). |
-| `data/final/claims_with_image_features.schema.json` | Machine-readable version of this dictionary. |
+| Table | Files | Columns | Use this when |
+| :-- | :-- | :-- | :-- |
+| **Analysis table** *(primary)* | `data/final/insurance_motor_claims.{csv,parquet}`<br>`data/final/insurance_motor_claims_strict.{csv,parquet}` | 43 | You want an ordinary data table: identifier, numerics, a date, and categoricals. Nothing else. |
+| **Audited table** | `data/final/claims_with_image_features.{csv,parquet}`<br>`data/final/claims_with_image_features_strict.{csv,parquet}` | 96 | You need provenance, hashes, confidences, validation flags or extraction metadata. |
 
-`.csv` twins of both release tables are written alongside the Parquet files.
+Both are one row per claim, keyed on `claim_id`, and join to each other directly. In each pair, the `_strict` file is the high-confidence subset — see [Release tables](#release-tables).
 
 - **Grain:** one row per insurance claim.
 - **Primary key:** `claim_id` (unique, non-null).
 - **Provenance:** see [`data-provenance.md`](data-provenance.md).
+- **Machine-readable schema** for the audited table: `data/final/claims_with_image_features.schema.json`.
 
-Columns fall into five groups:
+> **Critical caveat before use.** The policy and claim fields are original competition data. **Every field describing the vehicle or its damage is a model-generated observation of a photograph, not ground truth.** They carry the error characteristics of a vision model and must not be treated as adjuster-verified labels. See [Known limitations](#known-limitations).
+
+---
+
+# Part I — Analysis table (43 columns)
+
+`insurance_motor_claims.csv` / `.parquet`. Contains only claim attributes: 1 identifier, 5 numeric, 1 date, 36 categorical. No provenance, no hashes, no confidence scores, no extraction metadata, no boolean indicator or sentinel-marker columns, and no all-null columns.
+
+Everything omitted is still available in the audited table, joinable on `claim_id`.
+
+| # | Column | Type | Nullable | Description |
+| :-- | :-- | :-- | :-- | :-- |
+| 1 | `claim_id` | string | no | Unique claim identifier. Join key; drop it before modelling. |
+| 2 | `insurance_company` | categorical (11) | yes | Anonymised insurer code. [Levels](#enum-insurance_company) |
+| 3 | `vehicle_cost` | float | yes | Stated cost of the insured vehicle. Unitless. |
+| 4 | `min_coverage` | float | yes | Minimum coverage amount on the policy. Unitless. |
+| 5 | `max_coverage` | float | yes | Maximum coverage amount on the policy. Unitless. |
+| 6 | `policy_expiry_date` | date | yes | Policy expiry date. |
+| 7 | `condition` | categorical (2) | yes | **Target 1.** Damage indicator, `0`/`1`. Null on the 600 unlabelled test rows. [Levels](#enum-source_condition) |
+| 8 | `claim_amount` | float | yes | **Target 2.** Claim amount, ≥ 0. Unitless. Null on the test rows and where the source value was a missing-data placeholder. |
+| 9 | `vehicle_type` | categorical (9) | yes | Vehicle body type. [Levels](#31-vehicle-description) |
+| 10 | `vehicle_colour` | categorical (14) | yes | Dominant exterior colour. [Levels](#31-vehicle-description) |
+| 11 | `drivable_condition` | categorical (4) | yes | Visible-proxy drivability. Ordinal. [Levels](#31-vehicle-description) |
+| 12 | `damage_presence` | categorical (3) | yes | Whether damage is visible: `yes`/`no`/`unclear`. |
+| 13 | `damage_severity_visible` | categorical (5) | yes | Visible severity. Ordinal. [Levels](#32-damage-summary) |
+| 14 | `num_damaged_zones` | integer | yes | Count of the nine zones showing damage, 0–9. Recomputed from the zone columns, so it can never contradict them. |
+| 15 | `primary_damage_zone` | categorical (10) | yes | Worst-damaged zone. [Levels](#32-damage-summary) |
+| 16 | `secondary_damage_zone` | categorical (11) | yes | Second worst-damaged zone. [Levels](#32-damage-summary) |
+| 17 | `damage_pattern` | categorical (5) | yes | Spatial damage pattern. [Levels](#32-damage-summary) |
+| 18–26 | `damage_zone_*` | categorical (6) | yes | Damage type per zone: `left`, `front_left`, `front`, `front_right`, `right`, `rear_right`, `rear`, `rear_left`, `top`. [Levels](#33-per-zone-damage) |
+| 27–35 | `*_damage_visible` | categorical (3) | yes | Damage per part: bumper, headlight, windshield, window, wheel, door, hood, trunk/tailgate, roof. `yes`/`no`/`unclear`. [Detail](#34-part-level-damage) |
+| 36 | `airbag_deployed_visible` | categorical (4) | yes | `yes`/`no`/`not_visible`/`unclear`. |
+| 37 | `fluid_leak_visible` | categorical (3) | yes | `yes`/`no`/`unclear`. |
+| 38 | `vehicle_upright` | categorical (3) | yes | `yes`/`no`/`unclear`. |
+| 39 | `tow_required_visible_proxy` | categorical (3) | yes | `yes`/`no`/`unclear`. Visible proxy only. |
+| 40 | `photo_viewpoint` | categorical (11) | yes | Camera viewpoint. [Levels](#35-operational-and-scene-cues) |
+| 41 | `image_quality` | categorical (3) | yes | `poor` < `fair` < `good`. Ordinal. |
+| 42 | `occlusion_level` | categorical (4) | yes | `none` < `low` < `medium` < `high`. Ordinal. |
+| 43 | `lighting_condition` | categorical (4) | yes | `daylight`/`night`/`indoor`/`unclear`. |
+
+Full semantics for every level are in [Part II §3](#3-openai-derived-image-fields); the analysis table uses exactly the same level sets.
+
+### Notes on reading this table
+
+**Uncertainty labels are real levels, not missing values.** `unknown`, `unclear` and `not_visible` are retained rather than converted to null, because they carry information a null would destroy. In particular, `unknown` on a `damage_zone_*` column means *that zone is not visible in the photograph* — it is a statement about camera framing, not about damage. Recoding it to `none` will systematically understate damage.
+
+**Nulls mean genuinely absent data**: the unlabelled test split's targets, the source columns the competition published as blank, and the one placeholder claim amount.
+
+**Ordinal columns are stored unordered.** `damage_severity_visible`, `image_quality`, `occlusion_level` and `drivable_condition` have a natural order, but each also carries an uncertainty label that does not belong anywhere on that scale, so imposing a categorical order would misrepresent it. The intended orders are given in [§3](#3-openai-derived-image-fields) and in `ORDINAL_ORDERS` in `src/ffi_pipeline/schema.py`.
+
+**In Parquet**, categoricals are stored as pandas `category` dtype with the full declared level set, so levels that happen not to occur in a given release still exist. In CSV they are plain strings.
+
+---
+
+# Part II — Audited table (96 columns)
+
+`claims_with_image_features.csv` / `.parquet`. The analysis table plus the full audit trail. Columns fall into five groups:
 
 1. [Identifier and provenance](#1-identifier-and-provenance-fields)
 2. [Original competition tabular fields](#2-original-competition-tabular-fields)
 3. [OpenAI-derived image fields](#3-openai-derived-image-fields)
 4. [Extraction audit fields](#4-extraction-audit-fields)
 5. [Field-level confidence fields](#5-field-level-confidence-fields)
-
-> **Critical caveat before use.** Groups 1–2 are original competition data. Groups 3–5 are **model-generated observations of photographs, not ground truth**. They carry the error characteristics of a vision model and must not be treated as adjuster-verified labels. See [Known limitations](#known-limitations).
 
 ---
 
@@ -369,9 +423,16 @@ Rows are never silently dropped. Every rule emits a stable reason code, and fail
 
 ## Release tables
 
-**Broad release** — `claims_with_image_features.parquet`. All rows with valid source data and a successful extraction, including moderate-confidence and flagged rows. Retains realistic missingness and uncertainty, which is what makes it useful for missingness-sensitive synthetic-data benchmarking.
+The broad/strict split applies to both the analysis table and the audited table, giving four files (plus `.csv` twins):
 
-**Strict release** — `claims_with_image_features_strict.parquet`. Requires *all* of:
+| | Broad | Strict |
+| :-- | :-- | :-- |
+| **Analysis** (43 cols) | `insurance_motor_claims.parquet` | `insurance_motor_claims_strict.parquet` |
+| **Audited** (96 cols) | `claims_with_image_features.parquet` | `claims_with_image_features_strict.parquet` |
+
+**Broad release.** All rows with valid source data and a successful extraction, including moderate-confidence and flagged rows. Retains realistic missingness and uncertainty, which is what makes it useful for missingness-sensitive synthetic-data benchmarking.
+
+**Strict release.** Requires *all* of:
 
 - valid source financial fields (`vehicle_cost`, `min_coverage`, `max_coverage`, `policy_expiry_date` all non-null);
 - a readable, linked image;

@@ -19,6 +19,7 @@ from . import (
     stage_b_canonical,
     stage_c_extract,
     stage_d_merge,
+    stage_e_analysis,
 )
 from .config import ExtractionConfig
 
@@ -79,6 +80,9 @@ def main(argv: list[str] | None = None) -> int:
     _add_extraction_args(extract)
 
     sub.add_parser("merge", help="Stage D: validate, merge and write release tables")
+    sub.add_parser(
+        "analysis", help="Stage E: write the clean analysis table (no audit columns)"
+    )
 
     calibrate = sub.add_parser("calibrate", help="Emit the calibration review sample")
     calibrate.add_argument(
@@ -103,6 +107,8 @@ def main(argv: list[str] | None = None) -> int:
         stage_c_extract.run(_extraction_config(args), dry_run=args.dry_run)
     elif args.command == "merge":
         stage_d_merge.run()
+    elif args.command == "analysis":
+        stage_e_analysis.run()
     elif args.command == "calibrate":
         calibration.run(args.sample_size, args.seed)
     elif args.command == "all":
@@ -110,6 +116,7 @@ def main(argv: list[str] | None = None) -> int:
         stage_b_canonical.run()
         stage_c_extract.run(_extraction_config(args), dry_run=args.dry_run)
         stage_d_merge.run()
+        stage_e_analysis.run()
         if not args.skip_calibration and not args.dry_run:
             calibration.run()
 
