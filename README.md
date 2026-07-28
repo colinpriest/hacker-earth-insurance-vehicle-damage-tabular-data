@@ -81,6 +81,18 @@ PYTHONPATH=src python -m ffi_pipeline.cli extract --dry-run
 PYTHONPATH=src python -m ffi_pipeline.cli extract --limit 20 --run-label pilot
 ```
 
+### 5. Use it
+
+```python
+import pandas as pd
+
+df = pd.read_parquet("data/final/insurance_motor_claims.parquet")   # 1,999 x 43
+df[["vehicle_cost", "condition", "claim_amount",
+    "vehicle_type", "damage_severity_visible", "num_damaged_zones"]].head()
+```
+
+Parquet preserves the categorical dtypes and their full declared level sets; the `.csv` twin is plain text. Drop `claim_id` before modelling — it is a join key, not a feature.
+
 ---
 
 ## Pipeline stages
@@ -154,16 +166,25 @@ Ordinal columns (`damage_severity_visible`, `image_quality`, `occlusion_level`, 
 
 ---
 
-## Extracted image fields
+## Columns
 
-35 structured fields per photograph, all enum-constrained apart from the zone count (full definitions in the [data dictionary](docs/insurance-motor-claims-data-dictionary.md)):
+### From the original competition data (7)
+
+`insurance_company` (11 anonymised codes) · `vehicle_cost` · `min_coverage` · `max_coverage` · `policy_expiry_date` · `condition` (target 1, `0`/`1`) · `claim_amount` (target 2)
+
+### Derived from the photographs (35)
+
+All enum-constrained apart from the zone count (full definitions and every level in the [data dictionary](docs/insurance-motor-claims-data-dictionary.md)):
 
 - **Vehicle** — `vehicle_type`, `vehicle_colour`, `drivable_condition`
-- **Damage summary** — `damage_presence`, `damage_severity_visible`, `num_damaged_zones_visible`, `primary_damage_zone`, `secondary_damage_zone`, `damage_pattern`
+- **Damage summary** — `damage_presence`, `damage_severity_visible`, `num_damaged_zones`, `primary_damage_zone`, `secondary_damage_zone`, `damage_pattern`
 - **Nine zones** — `damage_zone_{left,front_left,front,front_right,right,rear_right,rear,rear_left,top}`, each `none`/`scratched`/`dented`/`burned`/`multiple`/`unknown`
-- **Nine parts** — bumper, headlight, windshield, window, wheel, door, hood, trunk/tailgate, roof
+- **Nine parts** — `{bumper,headlight,windshield,window,wheel,door,hood,trunk_tailgate,roof}_damage_visible`, each `yes`/`no`/`unclear`
 - **Scene cues** — `airbag_deployed_visible`, `fluid_leak_visible`, `vehicle_upright`, `tow_required_visible_proxy`, `photo_viewpoint`, `image_quality`, `occlusion_level`, `lighting_condition`
-- **Confidence** — `overall_image_confidence` plus 15 `conf_*` field-level scores
+
+Plus `claim_id`, giving the 43 columns of the analysis table.
+
+The audited table adds, on top of these: `overall_image_confidence` and 15 `conf_*` field-level scores, the extraction metadata, the validation flags, and the provenance and image-integrity columns.
 
 The prompt ([`prompts/image_extraction_v1_0.txt`](prompts/image_extraction_v1_0.txt)) restricts the model to visual observation and explicitly forbids inferring claim amount, liability, coverage or driver characteristics. **No tabular field is ever sent to the API** — the model sees the photograph and nothing else.
 
@@ -188,7 +209,7 @@ Everything lives in [`src/ffi_pipeline/config.py`](src/ffi_pipeline/config.py). 
 
 | Decision | Chosen | Why |
 | :-- | :-- | :-- |
-| Extraction scope | All 1,999 claims (train + test) | Maximises dataset size; test rows simply have null targets and are tagged `source_split` |
+| Extraction scope | All 1,999 claims (train + test) | Maximises dataset size; test rows simply have null targets, and carry `source_split` in the audited table |
 | Model | `gpt-5.4-mini` | Good vision quality with structured outputs at low cost, well matched to these small images |
 | `-999` in `Amount` | Nulled + flagged | It is a missing-data placeholder on a single row, not a negative claim; the raw value is preserved in `claim_amount_raw_amount` |
 | Calibration review | Sample generated, pipeline not blocked | Emits the review workbook and contact sheet without gating the full run on human coding |
@@ -209,16 +230,31 @@ The committed documentation describes this run (`gpt-5.4-mini`, prompt `img_extr
 | Broad release rows | 1,999 (887 `included`, 1,112 `included_flagged`) |
 | Strict release rows | 979 |
 | Excluded rows | 0 |
+| Analysis table | 1,999 × 43 broad · 979 × 43 strict |
 | `overall_image_confidence` | mean 0.72, median 0.82, range 0.02–0.97 |
 | Confidence bands | 1,118 high · 376 moderate · 505 low |
 
 Most frequent review flags: `unlabelled_split` (600, informational), `low_confidence` (505), `moderate_confidence` (376), `duplicate_image_reuse` (128), `zone_count_mismatch` (110), `missing_financial_fields` (89), `zero_zones_but_damage_present` (21), `motorcycle_parts_not_applicable` (18), `excess_burned_zones` (13).
 
-The released table was independently re-checked against the declared schema: column names and order, non-nullable columns, every categorical level, the [0, 9] zone-count range, all confidences in [0, 1], `claim_amount ≥ 0`, `max_coverage ≥ min_coverage`, and flag/status consistency. All checks pass.
+Both tables were independently re-checked against the declared schema. The audited table: column names and order, non-nullable columns, every categorical level, the [0, 9] zone-count range, all confidences in [0, 1], `claim_amount ≥ 0`, `max_coverage ≥ min_coverage`, flag/status consistency. The analysis table: column order, no boolean/all-null/audit columns surviving, every column numeric, date or categorical, every categorical value inside its declared level set, and values reconciling row-for-row with the audited table. All checks pass.
+
+The only nulls in the analysis table are the legitimate ones: 89 rows missing source financials, 600 unlabelled test `condition`, and 612 `claim_amount` (600 test + 11 published blank + 1 placeholder).
 
 ## Caveats
 
-**Reused photographs — read this before modelling.** 61 distinct images are attached to more than one claim row (128 rows; groups of 2, 3 and 4, with 20 groups spanning the train/test boundary). This is a property of the published competition data. The image-derived columns are therefore **not independent across rows**, and the published train/test split leaks. Group-split on `image_sha256`, or filter `duplicate_image_reuse`, before evaluating.
+**Reused photographs — read this before modelling.** 61 distinct images are attached to more than one claim row (128 rows; groups of 2, 3 and 4, with 20 groups spanning the train/test boundary). This is a property of the published competition data. The image-derived columns are therefore **not independent across rows**, and the published train/test split leaks.
+
+The columns you need to act on this — `image_sha256` and `duplicate_image_reuse` — live in the audited table, not the analysis table. Join them across on `claim_id`:
+
+```python
+import pandas as pd
+
+df    = pd.read_parquet("data/final/insurance_motor_claims.parquet")
+audit = pd.read_parquet("data/final/claims_with_image_features.parquet")
+
+df = df.merge(audit[["claim_id", "image_sha256", "duplicate_image_reuse"]], on="claim_id")
+clean = df[~df.duplicate_image_reuse]        # or group-split on image_sha256
+```
 
 **Model output, not ground truth.** The image-derived fields have not been validated against human coding at scale. Run `calibrate` and code the sample before treating them as labels. `drivable_condition` and `tow_required_visible_proxy` are the most inferential and warrant the most scrutiny.
 
@@ -232,7 +268,7 @@ In a small visual spot-check, damage fields (severity, zones, drivability, viewp
 
 **No currency or units** are documented for any monetary field. Treat them as unitless.
 
-**Test split has no targets** by construction: `source_condition` and all claim-amount columns are null for its 600 rows.
+**Test split has no targets** by construction: `condition` and `claim_amount` are null for its 600 rows, because the competition never published the hold-out labels. The analysis table carries no split indicator — a null `condition` *is* the test split. If you want it explicitly, join `source_split` from the audited table.
 
 ---
 
@@ -259,6 +295,7 @@ Material added by later derivative benchmarks (INSURBIAS synthetic narratives, c
 │   ├── stage_b_canonical.py   Stage B
 │   ├── stage_c_extract.py     Stage C
 │   ├── stage_d_merge.py       Stage D
+│   ├── stage_e_analysis.py    Stage E
 │   ├── calibration.py         stratified human-review sample
 │   └── cli.py                 command-line entry point
 ├── prompts/
@@ -271,5 +308,7 @@ Material added by later derivative benchmarks (INSURBIAS synthetic narratives, c
 ├── data/                      pipeline outputs (gitignored)
 ├── manifests/                 acquisition manifest, hashes, column mapping (gitignored)
 ├── requirements.txt
+├── .gitignore
+├── .env.example               template — copy to .env and add your key
 └── .env                       OPENAI_API_KEY (gitignored)
 ```
